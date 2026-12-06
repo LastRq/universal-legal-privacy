@@ -46,9 +46,20 @@ class ProjectAuditTests(unittest.TestCase):
             root = Path(td)
             for name in ("a.py", "b.py"):
                 (root / name).write_text("print('hello')")
+            (root / "tauri.conf.json").write_text("{}")
             report = self.run_audit(root, "--max-files", "1")
             self.assertTrue(report["truncated"])
             self.assertEqual(report["source_files_attempted"], 1)
+            self.assertEqual([p["platform"] for p in report["platform_candidates"]], ["desktop"])
+
+    def test_direct_import_works_without_scripts_on_syspath(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("project_audit_direct", ROOT / "scripts/project_audit.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        with tempfile.TemporaryDirectory() as td:
+            report = mod.audit(td)
+            self.assertEqual(report["status"], "manual-review-required")
 
 
 if __name__ == "__main__":

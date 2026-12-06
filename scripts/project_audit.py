@@ -10,13 +10,15 @@ import stat
 import sys
 
 sys.dont_write_bytecode = True
-from ulp import SKIP_DIRS, SKIP_NAME, PATTERNS, MAX_BYTES
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+from ulp import SKIP_DIRS, SKIP_NAME, PRIVATE_DIR, PATTERNS, MAX_BYTES, read_bounded_text
 
 # Only source code is read; manifests are identified by name without reading contents.
 SOURCE_EXT = {".js", ".jsx", ".ts", ".tsx", ".py", ".rs", ".go", ".java", ".kt",
               ".kts", ".swift", ".vue", ".svelte", ".html", ".php", ".cs", ".dart",
               ".rb", ".cpp", ".c", ".h", ".hpp", ".gd", ".lua", ".sh", ".ps1"}
-PRIVATE_DIR = re.compile(r"^(?:data|userdata|user-data|users|profiles|records|secrets|credentials|keys|vaults|exports|backups|dumps|logs|uploads|storage|databases|fixtures|testdata|samples|\.ssh|\.aws|\.gnupg)$", re.I)
 PLATFORM_NAMES = {
     "index.html": "web",
     "next.config.js": "web", "next.config.ts": "web", "next.config.mjs": "web",
@@ -87,7 +89,7 @@ def audit(root, max_files=4000, max_entries=MAX_ENTRIES):
         dirs[:] = kept
         for name in sorted(files):
             examined += 1
-            if examined > max_entries or scanned >= max_files:
+            if examined > max_entries:
                 truncated = True
                 break
             p = Path(parent) / name
@@ -111,16 +113,19 @@ def audit(root, max_files=4000, max_entries=MAX_ENTRIES):
                     omissions["platform-limit"] += 1
                 if p.suffix.lower() not in SOURCE_EXT:
                     continue
+                if scanned >= max_files:
+                    truncated = True
+                    omissions["source-file-limit"] += 1
+                    continue
                 if st.st_size > MAX_BYTES:
                     omissions["oversize-source"] += 1
                     continue
                 scanned += 1
-                with p.open("rb") as f:
-                    raw = f.read(MAX_BYTES + 1)
-                if len(raw) > MAX_BYTES or b"\x00" in raw:
+                text = read_bounded_text(p)
+                if text is None:
                     omissions["oversize-or-binary"] += 1
                     continue
-                for n, line in enumerate(raw.decode("utf-8", errors="replace").splitlines(), 1):
+                for n, line in enumerate(text.splitlines(), 1):
                     for label, rule in RULES.items():
                         if rule.search(line):
                             categories[label] += 1

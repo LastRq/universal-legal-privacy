@@ -32,6 +32,7 @@ CODE_EXT = {".js", ".jsx", ".ts", ".tsx", ".py", ".rs", ".go", ".java", ".kt",
             ".swift", ".vue", ".svelte", ".html", ".php", ".cs", ".dart", ".rb", ".sql",
             ".json", ".toml", ".yaml", ".yml", ".xml", ".gradle", ".properties"}
 SKIP_NAME = re.compile(r"(^\.env(?:\.|$)|secret|credential|private[_-]?key|\.pem$|\.p12$|\.pfx$|\.keystore$|\.lock$|\.min\.js$|package-lock\.json$|pnpm-lock\.yaml$|yarn\.lock$|(^|[_.-])backup([_.-]|$)|dump\.sql$)", re.I)
+PRIVATE_DIR = re.compile(r"^(?:data|userdata|user-data|users|profiles|records|secrets|credentials|keys|vaults|exports|backups|dumps|logs|uploads|storage|databases|fixtures|testdata|samples|\.ssh|\.aws|\.gnupg)$", re.I)
 # Pattern descriptions are *signals*, never evidence that data was processed or disclosed.
 PATTERNS = {
     "form-input": re.compile(r"<form\b|<input\b|formdata\b|request\.form\b", re.I),
@@ -100,10 +101,23 @@ def write_private(path: Path, content: str) -> None:
         f.write(content)
 
 
+def read_bounded_text(path: Path, max_bytes: int = MAX_BYTES) -> str | None:
+    with path.open("rb") as f:
+        raw = f.read(max_bytes + 1)
+    if len(raw) > max_bytes or b"\x00" in raw:
+        return None
+    return raw.decode("utf-8", errors="replace")
+
+
 def iter_project_files(project: Path, max_files: int):
     examined = 0
     for parent, dirs, files in os.walk(project, followlinks=False):
-        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS and not (Path(parent) / d).is_symlink())
+        dirs[:] = sorted(
+            d for d in dirs
+            if d not in SKIP_DIRS and not d.startswith(".")
+            and not PRIVATE_DIR.fullmatch(d) and not SKIP_NAME.search(d)
+            and not (Path(parent) / d).is_symlink()
+        )
         for filename in sorted(files):
             candidate = Path(parent) / filename
             if candidate.is_symlink() or SKIP_NAME.search(filename) or candidate.suffix.lower() not in CODE_EXT:
@@ -121,30 +135,32 @@ def iter_project_files(project: Path, max_files: int):
 
 def scan_project(project: Path, max_files: int = 8000) -> dict:
     signals: list[dict] = []
+    categories: Counter = Counter()
     count = 0
     omitted = 0
     for file in iter_project_files(project, max_files):
         count += 1
         try:
-            with file.open("r", encoding="utf-8", errors="replace") as f:
-                for line_no, line in enumerate(f, 1):
-                    if "\x00" in line:
-                        break
-                    # No source lines, personal values or matching substrings in output.
-                    for rule, pattern in PATTERNS.items():
-                        if pattern.search(line):
-                            if len(signals) < MAX_RESULTS:
-                                signals.append({"file": file.relative_to(project).as_posix(),
-                                                "line": line_no, "signal": rule, "confidence": "candidate-only"})
-                            else:
-                                omitted += 1
+            text = read_bounded_text(file)
+            if text is None:
+                continue
+            for line_no, line in enumerate(text.splitlines(), 1):
+                # No source lines, personal values or matching substrings in output.
+                for rule, pattern in PATTERNS.items():
+                    if pattern.search(line):
+                        categories[rule] += 1
+                        if len(signals) < MAX_RESULTS:
+                            signals.append({"file": file.relative_to(project).as_posix(),
+                                            "line": line_no, "signal": rule, "confidence": "candidate-only"})
+                        else:
+                            omitted += 1
         except (OSError, UnicodeError):
             continue
     return {
         "tool": NAME, "version": VERSION, "mode": "read-only-candidate-scan",
         "generated_on": date.today().isoformat(), "files_scanned": count,
         "max_files": max_files, "signals_count": len(signals), "signals_omitted": omitted,
-        "signal_categories": dict(sorted(Counter(x["signal"] for x in signals).items())),
+        "signal_categories": dict(sorted(categories.items())),
         "signals": signals,
         "disclaimer": "Candidate indicators, NOT proof of collection, vendor configuration, legality or absence of tracking. No source excerpts or values retained."
     }
@@ -201,9 +217,10 @@ def list_field(obj: dict, key: str, label: str, errors: list):
 
 
 def read_profile(path: str) -> dict:
-    p = Path(path).expanduser().resolve()
-    if not p.is_file() or p.is_symlink():
+    raw = Path(path).expanduser()
+    if raw.is_symlink() or not raw.is_file():
         raise UsageError("Profile must be a regular local JSON file")
+    p = raw.resolve()
     if p.stat().st_size > 256_000:
         raise UsageError("Profile exceeds size limit")
     try:
@@ -263,7 +280,7 @@ def validate_profile(obj: dict, kinds: list[str]) -> list[str]:
             if isinstance(src.get("jurisdiction"), str):
                 covered.add(src["jurisdiction"].strip().casefold())
         for market in markets:
-            if market.casefold() not in covered:
+            if market.strip().casefold() not in covered:
                 errors.append(f"No verified official source for service country: {market}")
     if "privacy" in kinds:
         operations = obj.get("processing")
@@ -305,8 +322,8 @@ def validate_profile(obj: dict, kinds: list[str]) -> list[str]:
 
 def command_validate(args):
     profile = read_profile(args.profile)
-    kinds = sorted(set(args.types.split(",")))
-    if any(kind not in {"privacy", "terms", "cookies"} for kind in kinds):
+    kinds = sorted({x.strip() for x in args.types.split(",") if x.strip()})
+    if not kinds or any(kind not in {"privacy", "terms", "cookies"} for kind in kinds):
         raise UsageError("Supported draft types: privacy,terms,cookies")
     errors = validate_profile(profile, kinds)
     json_print({"status": "valid" if not errors else "blocked", "errors": errors, "checked_types": kinds,
@@ -318,12 +335,6 @@ def command_validate(args):
 def markdown_clean(v: str) -> str:
     # Prevent arbitrary markup/embedded script in generated public-facing draft.
     return re.sub(r"[<>]", "", str(v)).strip().replace("\r", " ")
-
-
-def li(items: list) -> str:
-    if not items:
-        return "- None identified in the confirmed inventory (verify this statement before publication)."
-    return "\n".join(f"- {markdown_clean(x)}" for x in items)
 
 
 def draft_header(kind: str, profile: dict) -> str:
@@ -403,7 +414,7 @@ def make_cookies(profile: dict) -> str:
 def command_draft(args):
     require_work_permission(args)
     project = real_path(args.project)
-    kinds = [x.strip() for x in args.types.split(",")]
+    kinds = list(dict.fromkeys(x.strip() for x in args.types.split(",") if x.strip()))
     if not kinds or any(x not in {"privacy", "terms", "cookies"} for x in kinds):
         raise UsageError("Choose privacy,terms,cookies")
     profile = read_profile(args.profile)
@@ -497,6 +508,34 @@ def command_verify(args):
             failures.append("LICENSE file does not appear to contain the full Apache License 2.0")
     if manifest.is_file() and "license: Apache-2.0" not in manifest.read_text(encoding="utf-8"):
         failures.append("SKILL.md metadata does not declare Apache-2.0")
+    catalog_path = root / "references/modular/catalog.json"
+    if catalog_path.is_file():
+        try:
+            cat = json.loads(catalog_path.read_text(encoding="utf-8"))
+            expected = {"sectors": 40, "models": 24, "capabilities": 35}
+            fields = {"id", "activation", "investigate", "controls", "review"}
+            groups = cat.get("modules")
+            if not isinstance(groups, dict) or set(groups) != set(expected):
+                failures.append("Modular catalog categories do not match expected 40/24/35 layout")
+            else:
+                seen_ids = set()
+                for group_name, expected_count in expected.items():
+                    items = groups[group_name]
+                    if not isinstance(items, list) or len(items) != expected_count:
+                        failures.append(f"Modular catalog {group_name} count mismatch (expected {expected_count})")
+                        continue
+                    ids = [it.get("id") for it in items if isinstance(it, dict)]
+                    if len(ids) != expected_count or len(set(ids)) != expected_count:
+                        failures.append(f"Modular catalog {group_name} has duplicate or missing IDs")
+                    if seen_ids.intersection(ids):
+                        failures.append(f"Modular catalog {group_name} has cross-category duplicate IDs")
+                    seen_ids.update(ids)
+                    for it in items:
+                        if not isinstance(it, dict) or set(it) != fields or any(not isinstance(v, str) or not v.strip() for v in it.values()):
+                            failures.append(f"Modular catalog {group_name} has malformed module entry")
+                            break
+        except (OSError, ValueError) as exc:
+            failures.append(f"Modular catalog invalid JSON: {exc}")
     json_print({"package": str(root), "status": "pass" if not failures else "fail", "failures": failures,
                 "note": "Package structure check only; does not execute Antigravity, Claude or Codex."})
     if failures:

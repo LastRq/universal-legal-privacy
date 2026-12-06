@@ -37,6 +37,22 @@ class ModuleTests(unittest.TestCase):
         self.assertIn("Confirm applicable jurisdictions", result["blockers"])
         self.assertIn("Verify official legal sources and applicability", result["blockers"])
 
+    def test_no_cross_category_duplicates(self):
+        groups = planner.load_catalog()
+        all_ids = [item["id"] for items in groups.values() for item in items]
+        self.assertEqual(len(all_ids), 99)
+        self.assertEqual(len(set(all_ids)), 99)
+
+    def test_jurisdiction_normalization_blank_and_multijurisdiction(self):
+        result = planner.plan(
+            {"sectors": ["finance"], "models": ["b2c"], "capabilities": ["international-transfers"]},
+            ["ec", " EC ", "eu", "EU"],
+        )
+        self.assertEqual(result["jurisdictions_to_verify"], ["EC", "EU"])
+        self.assertIn("Assess cross-jurisdiction conflicts without assuming strictest-rule resolution", result["blockers"])
+        with self.assertRaises(ValueError):
+            planner.plan({"sectors": ["technology"], "models": ["saas"]}, ["   "])
+
 
 if __name__ == "__main__":
     unittest.main()

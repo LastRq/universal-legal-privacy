@@ -136,8 +136,57 @@ class LocalCLITests(unittest.TestCase):
             self.assertTrue((dest/'SKILL.md').exists())
             self.assertTrue((dest/'LICENSE').exists())
             self.assertTrue((dest/'scripts/ulp.py').exists())
+            self.assertTrue((dest/'scripts/module_plan.py').exists())
+            self.assertTrue((dest/'scripts/project_audit.py').exists())
+            self.assertTrue((dest/'references/modular/catalog.json').exists())
+            v=self.run_cli('verify-bundle','--root',dest)
+            self.assertEqual(v.returncode,0,v.stderr+v.stdout)
             b=self.run_cli('install','--agent',agent,'--scope','project','--project',project,'--approve-install')
             self.assertNotEqual(b.returncode,0)
+
+    def test_scan_excludes_private_dirs_and_hidden_dirs(self):
+        (self.project/'vaults').mkdir()
+        (self.project/'vaults'/'real.py').write_text("const email = 'x@example.com'; google-analytics.com")
+        (self.project/'.ssh').mkdir()
+        (self.project/'.ssh'/'config.py').write_text("google-analytics.com")
+        r=self.run_cli('scan','--project',self.project)
+        self.assertEqual(r.returncode,0,r.stderr)
+        data=json.loads(r.stdout)
+        self.assertEqual(data['signals_count'],0)
+
+    def test_validate_and_draft_types_whitespace_and_dedupe(self):
+        obj=self.fixture_profile()
+        obj['project']['service_countries']=[' Testland ']
+        profile=self.project/'profile.json'
+        profile.write_text(json.dumps(obj))
+        v=self.run_cli('validate-profile','--profile',profile,'--types','privacy, terms')
+        self.assertEqual(v.returncode,0,v.stderr+v.stdout)
+        d=self.run_cli('draft','--project',self.project,'--profile',profile,'--types','privacy, privacy','--approve-workfiles')
+        self.assertEqual(d.returncode,0,d.stderr+d.stdout)
+        docs=list((self.project/'.legal-privacy/work/drafts').glob('*.md'))
+        self.assertEqual(len(docs),1)
+
+    def test_verify_bundle_detects_corrupt_catalog(self):
+        proj=self.project/'bundle_bad'
+        proj.mkdir()
+        a=self.run_cli('install','--agent','antigravity','--scope','project','--project',proj,'--approve-install')
+        self.assertEqual(a.returncode,0,a.stderr)
+        dest=proj/'.agents/skills/universal-legal-privacy'
+        (dest/'references/modular/catalog.json').write_text('{"version":"1.2.0","modules":{"sectors":[],"models":[],"capabilities":[]}}')
+        v=self.run_cli('verify-bundle','--root',dest)
+        self.assertEqual(v.returncode,2)
+        self.assertIn('count mismatch',v.stdout)
+
+    def test_read_profile_rejects_symlink_before_resolve(self):
+        real=self.project/'real.json'
+        real.write_text(json.dumps(self.fixture_profile()))
+        link=self.project/'link.json'
+        try:
+            link.symlink_to(real)
+        except OSError:
+            self.skipTest('Symlinks unsupported')
+        with self.assertRaises(ulp.UsageError):
+            ulp.read_profile(str(link))
 
     def test_install_refuses_without_approval(self):
         r=self.run_cli('install','--agent','claude','--scope','project','--project',self.project)
